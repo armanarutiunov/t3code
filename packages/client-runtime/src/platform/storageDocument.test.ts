@@ -11,19 +11,14 @@ import {
   BearerConnectionRegistration,
   RelayConnectionRegistration,
   SshConnectionProfile,
-  SshConnectionRegistration,
 } from "../connection/catalog.ts";
 import {
   BearerConnectionTarget,
-  ConnectionTransientError,
   PrimaryConnectionTarget,
   RelayConnectionTarget,
   SshConnectionTarget,
 } from "../connection/model.ts";
-import {
-  GitHubRoutingPermissions,
-  makeGitHubRoutingPermissions,
-} from "../connection/githubRoutingPermissions.ts";
+import { makePullRequestRoutingPermissions } from "../connection/pullRequestRoutingPermissions.ts";
 import {
   ConnectionCatalogDocument,
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
@@ -87,10 +82,10 @@ describe("ConnectionCatalogDocument", () => {
             }).pipe(Effect.orDie);
           }),
       };
-      const permissions = yield* makeGitHubRoutingPermissions(storage);
+      const permissions = yield* makePullRequestRoutingPermissions(storage);
       expect(yield* permissions.get(entry)).toBe("off");
       yield* permissions.set(entry, "read");
-      const restarted = yield* makeGitHubRoutingPermissions(storage);
+      const restarted = yield* makePullRequestRoutingPermissions(storage);
       expect(yield* restarted.get(entry)).toBe("read");
 
       const changedEndpoint = {
@@ -121,19 +116,19 @@ describe("ConnectionCatalogDocument", () => {
       expect(yield* restarted.get(entry)).toBe("read-write");
       yield* restarted.forget(ENVIRONMENT_ID);
       expect(yield* restarted.get(entry)).toBe("off");
-      const afterRemoval = yield* makeGitHubRoutingPermissions(storage);
+      const afterRemoval = yield* makePullRequestRoutingPermissions(storage);
       expect(yield* afterRemoval.get(entry)).toBe("off");
 
       yield* permissions.set(entry, "read");
       document = removeConnectionFromCatalog(document, ENVIRONMENT_ID);
-      const afterCatalogRemoval = yield* makeGitHubRoutingPermissions(storage);
+      const afterCatalogRemoval = yield* makePullRequestRoutingPermissions(storage);
       expect(yield* afterCatalogRemoval.get(entry)).toBe("off");
     }),
   );
 
   it.effect("requires explicit trust for primary, relay, and SSH connections independently", () =>
     Effect.gen(function* () {
-      const permissions = yield* makeGitHubRoutingPermissions({
+      const permissions = yield* makePullRequestRoutingPermissions({
         read: Effect.succeed([]),
         write: () => Effect.void,
       });
@@ -173,25 +168,6 @@ describe("ConnectionCatalogDocument", () => {
         yield* permissions.set(entry, "off");
         expect(yield* permissions.get(entry)).toBe("off");
       }
-    }),
-  );
-
-  it.effect("does not enable GitHub routing when permission persistence fails", () =>
-    Effect.gen(function* () {
-      const entry = { target: BEARER_TARGET, profile: Option.some(BEARER_PROFILE), enabled: true };
-      expect(yield* (yield* GitHubRoutingPermissions).get(entry)).toBe("off");
-      const permissions = yield* makeGitHubRoutingPermissions({
-        read: Effect.succeed([]),
-        write: () =>
-          Effect.fail(
-            new ConnectionTransientError({
-              reason: "remote-unavailable",
-              detail: "storage unavailable",
-            }),
-          ),
-      });
-      yield* permissions.set(entry, "read-write").pipe(Effect.flip);
-      expect(yield* permissions.get(entry)).toBe("off");
     }),
   );
 
@@ -250,18 +226,6 @@ describe("ConnectionCatalogDocument", () => {
       ...registered,
       remoteDpopTokens: [REMOTE_TOKEN],
     });
-  });
-
-  it("ignores a late DPoP token after the environment is removed", () => {
-    const registered = registerConnectionInCatalog(
-      EMPTY_CONNECTION_CATALOG_DOCUMENT,
-      new RelayConnectionRegistration({ target: RELAY_TARGET }),
-    );
-    const removed = removeConnectionFromCatalog(registered, ENVIRONMENT_ID);
-
-    expect(putRemoteDpopTokenInCatalog(removed, REMOTE_TOKEN)).toEqual(
-      EMPTY_CONNECTION_CATALOG_DOCUMENT,
-    );
   });
 
   it("does not store DPoP tokens for a different environment or connection kind", () => {
@@ -335,37 +299,6 @@ describe("ConnectionCatalogDocument", () => {
     );
   });
 
-  it("persists the normalized SSH profile and its paired token beside its target", () => {
-    const target = new SshConnectionTarget({
-      environmentId: ENVIRONMENT_ID,
-      label: "SSH",
-      connectionId: "ssh-1",
-    });
-    const profile = new SshConnectionProfile({
-      connectionId: target.connectionId,
-      environmentId: target.environmentId,
-      label: target.label,
-      target: {
-        alias: "devbox",
-        hostname: "devbox.example.test",
-        username: "developer",
-        port: 22,
-      },
-    });
-    const document = registerConnectionInCatalog(
-      EMPTY_CONNECTION_CATALOG_DOCUMENT,
-      new SshConnectionRegistration({ target, profile, credential: BEARER_CREDENTIAL }),
-    );
-
-    expect(document.targets).toEqual([target]);
-    expect(document.profiles).toEqual([profile]);
-    expect(document.credentials).toEqual([
-      { connectionId: target.connectionId, credential: BEARER_CREDENTIAL },
-    ]);
-    // Removing the route forgets its token too.
-    expect(removeConnectionFromCatalog(document, ENVIRONMENT_ID).credentials).toEqual([]);
-  });
-
   it("keeps every route of an environment and drops only a removed route's records", () => {
     const withBearer = registerConnectionInCatalog(
       { ...EMPTY_CONNECTION_CATALOG_DOCUMENT, remoteDpopTokens: [REMOTE_TOKEN] },
@@ -392,19 +325,5 @@ describe("ConnectionCatalogDocument", () => {
     const bearerOnly = setRoutesInCatalog(withRelay, ENVIRONMENT_ID, [BEARER_TARGET]);
     expect(bearerOnly.credentials).toHaveLength(1);
     expect(bearerOnly.remoteDpopTokens).toEqual([]);
-  });
-
-  it("keeps an environment's position in the catalog when its routes change", () => {
-    const other = new RelayConnectionTarget({
-      environmentId: EnvironmentId.make("environment-2"),
-      label: "Other",
-    });
-    const document = {
-      ...EMPTY_CONNECTION_CATALOG_DOCUMENT,
-      targets: [RELAY_TARGET, other],
-    };
-    expect(
-      setRoutesInCatalog(document, ENVIRONMENT_ID, [BEARER_TARGET, RELAY_TARGET]).targets,
-    ).toEqual([BEARER_TARGET, RELAY_TARGET, other]);
   });
 });

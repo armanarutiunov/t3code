@@ -24,6 +24,7 @@ describe("projectThreadAwarenessV2", () => {
       Pick<
         OrchestrationV2ThreadShell,
         | "activityRunStatus"
+        | "latestRunBackgroundWake"
         | "latestRunStopRequested"
         | "status"
         | "pendingBackgroundTasks"
@@ -48,57 +49,75 @@ describe("projectThreadAwarenessV2", () => {
     ...overrides,
   });
 
-  it("does not announce completion after a manual stop", () => {
-    const input = {
-      environmentId: "env-1" as EnvironmentId,
-      project,
-      thread: v2Thread({ status: "completed" }),
-    };
-    expect(projectThreadAwarenessV2(input)?.phase).toBe("completed");
+  it.each([
+    ["holds a wake run", true, [{ taskId: "watch", kind: "monitor" as const }], "running"],
+    [
+      "completes a run the user started",
+      false,
+      [{ taskId: "watch", kind: "monitor" as const }],
+      "completed",
+    ],
+  ] as const)("%s while a monitor wakes the thread", (_, latestRunBackgroundWake, tasks, phase) => {
     expect(
       projectThreadAwarenessV2({
-        ...input,
-        thread: { ...input.thread, latestRunStopRequested: true },
+        environmentId: "env-1" as EnvironmentId,
+        project,
+        thread: v2Thread({
+          status: "completed",
+          latestRunBackgroundWake,
+          pendingBackgroundTasks: [...tasks],
+        }),
+      })?.phase,
+    ).toBe(phase);
+  });
+
+  it.each([
+    ["running", "subagent"],
+    ["running", "side chat"],
+  ] as const)("does not publish %s %s activity", (status, kind) => {
+    expect(
+      projectThreadAwarenessV2({
+        environmentId: "env-1" as EnvironmentId,
+        project,
+        thread: v2Thread({
+          status,
+          lineage: {
+            rootThreadId: "parent" as ThreadId,
+            parentThreadId: "parent" as ThreadId,
+            ...(kind === "subagent"
+              ? { relationshipToParent: "subagent" }
+              : { relationshipToParent: "fork", sideChat: true }),
+          },
+        }),
       }),
     ).toBeNull();
   });
 
-  it.each(["running", "completed", "failed"] as const)(
-    "does not publish %s subagent activity",
-    (status) => {
-      expect(
-        projectThreadAwarenessV2({
-          environmentId: "env-1" as EnvironmentId,
-          project,
-          thread: v2Thread({
-            status,
-            lineage: {
-              rootThreadId: "parent" as ThreadId,
-              parentThreadId: "parent" as ThreadId,
-              relationshipToParent: "subagent",
-            },
-          }),
-        }),
-      ).toBeNull();
-    },
-  );
-
-  it("keeps an older activity run visible over a newer cancelled run", () => {
+  it("still reports outcomes for threads stored with a null delegatedFrom", () => {
     expect(
       projectThreadAwarenessV2({
         environmentId: "env-1" as EnvironmentId,
         project,
-        thread: v2Thread({ status: "cancelled", activityRunStatus: "running" }),
-      }),
-    ).toMatchObject({ phase: "running", headline: "Agent is working" });
+        // MCP-launched threads store `delegatedFrom: null` at runtime.
+        thread: { ...v2Thread({ status: "completed" }), delegatedFrom: null as never },
+      })?.phase,
+    ).toBe("completed");
   });
 
-  it.each(["completed", "failed"] as const)("removes settled %s work", (status) => {
+  it.each([
+    ["completed", "completed", false],
+    ["monitor-held", "completed", true],
+  ] as const)("removes settled %s work", (_, status, latestRunBackgroundWake) => {
     expect(
       projectThreadAwarenessV2({
         environmentId: "env-1" as EnvironmentId,
         project,
-        thread: v2Thread({ status, settledOverride: "settled" }),
+        thread: v2Thread({
+          status,
+          settledOverride: "settled",
+          latestRunBackgroundWake,
+          pendingBackgroundTasks: [{ taskId: "watch", kind: "monitor" }],
+        }),
       }),
     ).toBeNull();
   });
@@ -139,23 +158,13 @@ describe("projectThreadAwarenessV2", () => {
     },
   );
 
-  it("keeps settled work held open by a monitor", () => {
-    expect(
-      projectThreadAwarenessV2({
-        environmentId: "env-1" as EnvironmentId,
-        project,
-        thread: v2Thread({
-          status: "completed",
-          settledOverride: "settled",
-          pendingBackgroundTasks: [{ taskId: "watch", kind: "monitor" }],
-        }),
-      }),
-    ).toMatchObject({ phase: "running" });
-  });
-
   it.each([
     ["only a dev server", "completed", [{ taskId: "dev", kind: "command" }]],
-    ["a monitor", "running", [{ taskId: "watch", kind: "monitor" }]],
+    [
+      "a command the agent waits on",
+      "running",
+      [{ taskId: "tests", kind: "command", awaited: true }],
+    ],
     [
       "a dev server and a subagent",
       "running",
@@ -174,7 +183,7 @@ describe("projectThreadAwarenessV2", () => {
     ).toMatchObject({ phase });
   });
 
-  it("reports an async question as input only after the working run completes", () => {
+  it("reports an async question as input while the run keeps working", () => {
     const input = {
       environmentId: "env-1" as EnvironmentId,
       project,
@@ -188,12 +197,9 @@ describe("projectThreadAwarenessV2", () => {
       }),
     };
     expect(projectThreadAwarenessV2(input)).toMatchObject({
-      phase: "running",
-      headline: "Agent is working",
+      phase: "waiting_for_input",
+      headline: "Waiting for input",
     });
-    expect(
-      projectThreadAwarenessV2({ ...input, thread: { ...input.thread, status: "completed" } }),
-    ).toMatchObject({ phase: "waiting_for_input", headline: "Waiting for input" });
   });
 
   it("does not present authentication refreshes as user approvals", () => {

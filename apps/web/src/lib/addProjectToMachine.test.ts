@@ -1,36 +1,13 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { cloneUrlForProtocol, cloneUrlProtocol } from "./addProjectToMachine";
+import { withDecodedBom } from "./addProjectToMachine";
 
-describe("cloneUrlForProtocol", () => {
-  it("switches between scp-style SSH and HTTPS", () => {
-    expect(cloneUrlForProtocol("git@github.com:pingdotgg/t3code.git", "https")).toBe(
-      "https://github.com/pingdotgg/t3code.git",
-    );
-    expect(cloneUrlForProtocol("https://github.com/pingdotgg/t3code.git", "ssh")).toBe(
-      "git@github.com:pingdotgg/t3code.git",
-    );
-    expect(cloneUrlForProtocol("ssh://git@gitlab.com/group/sub/repo.git", "https")).toBe(
-      "https://gitlab.com/group/sub/repo.git",
-    );
-  });
-
-  it("keeps the URL as is for its own protocol and drops HTTPS credentials on switch", () => {
-    expect(cloneUrlForProtocol("https://token@github.com/a/b.git", "https")).toBe(
-      "https://token@github.com/a/b.git",
-    );
-    expect(cloneUrlForProtocol("https://token@github.com/a/b.git", "ssh")).toBe(
-      "git@github.com:a/b.git",
-    );
-  });
-
-  it("refuses rewrites that would guess wrong", () => {
-    expect(cloneUrlForProtocol("ssh://git@host.example:2222/a/b.git", "https")).toBeNull();
-    expect(cloneUrlForProtocol("https://host.example:8443/a/b.git", "ssh")).toBeNull();
-    expect(cloneUrlForProtocol("https://host.example:8443/a/b.git", "https")).toBe(
-      "https://host.example:8443/a/b.git",
-    );
-    expect(cloneUrlForProtocol("/srv/git/repo.git", "https")).toBeNull();
-    expect(cloneUrlProtocol("file:///srv/git/repo.git")).toBeNull();
+describe("withDecodedBom", () => {
+  it.each([
+    ["restores a BOM the read decoded away", "FOO=bar\n", 11, "\uFEFFFOO=bar\n"],
+    ["leaves text without a BOM alone", "FOO=bar\n", 8, "FOO=bar\n"],
+    ["counts multi-byte characters as bytes", "KEY=é€\n", 10, "KEY=é€\n"],
+  ])("%s", (_name, contents, byteLength, expected) => {
+    expect(withDecodedBom({ contents, byteLength })).toBe(expected);
   });
 });

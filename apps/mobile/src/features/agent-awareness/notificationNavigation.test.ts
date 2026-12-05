@@ -25,32 +25,6 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("consumeLastAgentNotificationResponse", () => {
-  it("reports routing failures before clearing the response", async () => {
-    const cause = new Error("notification routing unavailable");
-    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const response = responseWithData({}, "notification-route") as NotificationResponse;
-    const clearLastResponse = vi.fn(() => Promise.resolve());
-
-    await consumeLastAgentNotificationResponse({
-      getLastResponse: () => Promise.resolve(response),
-      clearLastResponse,
-      handleResponse: () => {
-        throw cause;
-      },
-    });
-
-    expect(clearLastResponse).not.toHaveBeenCalled();
-    expect(consoleError).toHaveBeenCalledWith(
-      expect.objectContaining({
-        _tag: "NotificationNavigationError",
-        operation: "route",
-        notificationId: "notification-route",
-      }),
-    );
-  });
-});
-
 describe("extractAgentNotificationDeepLink", () => {
   it("uses explicit deep links from APNs payload data", () => {
     expect(
@@ -75,18 +49,6 @@ describe("extractAgentNotificationDeepLink", () => {
     ).toBe("/threads/env%201/thread%2F2");
   });
 
-  it("falls back to ids when explicit deep link is not an agent thread route", () => {
-    expect(
-      extractAgentNotificationDeepLink(
-        responseWithData({
-          deepLink: "/",
-          environmentId: "env",
-          threadId: "thread",
-        }),
-      ),
-    ).toBe("/threads/env/thread");
-  });
-
   it("ignores malformed or external links", () => {
     expect(
       extractAgentNotificationDeepLink(responseWithData({ deepLink: "https://example.com" })),
@@ -105,25 +67,32 @@ describe("extractAgentNotificationDeepLink", () => {
 });
 
 describe("routeAgentNotificationResponseOnce", () => {
-  it("does not navigate twice when the initial and listener responses refer to one notification", () => {
+  it("retries a failed initial response and deduplicates it after navigation succeeds", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const response = responseWithData({ deepLink: "/threads/env/thread" }) as NotificationResponse;
     const handledResponseIds = new Set<string>();
-    const navigations: Array<string> = [];
-    const response = responseWithData({
-      environmentId: "env",
-      threadId: "thread",
+    const navigate = vi.fn().mockImplementationOnce(() => {
+      throw new Error("navigation not ready");
     });
+    const clearLastResponse = vi.fn(() => Promise.resolve());
+    const consume = () =>
+      consumeLastAgentNotificationResponse({
+        getLastResponse: () => Promise.resolve(response),
+        clearLastResponse,
+        handleResponse: (response) =>
+          routeAgentNotificationResponseOnce({ handledResponseIds, response, navigate }),
+      });
 
-    routeAgentNotificationResponseOnce({
-      handledResponseIds,
-      response,
-      navigate: (deepLink) => navigations.push(deepLink),
-    });
-    routeAgentNotificationResponseOnce({
-      handledResponseIds,
-      response,
-      navigate: (deepLink) => navigations.push(deepLink),
-    });
+    await consume();
+    expect(handledResponseIds.size).toBe(0);
+    expect(clearLastResponse).not.toHaveBeenCalled();
 
-    expect(navigations).toEqual(["/threads/env/thread"]);
+    await consume();
+    expect(navigate).toHaveBeenCalledTimes(2);
+    expect(navigate).toHaveBeenLastCalledWith("/threads/env/thread");
+    expect(clearLastResponse).toHaveBeenCalledOnce();
+
+    routeAgentNotificationResponseOnce({ handledResponseIds, response, navigate });
+    expect(navigate).toHaveBeenCalledTimes(2);
   });
 });

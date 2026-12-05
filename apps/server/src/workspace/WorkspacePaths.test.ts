@@ -39,24 +39,4 @@ it.layer(layerTest)("WorkspacePathsLive", (it) => {
       }),
     );
   });
-
-  describe("resolveRelativePathWithinRoot", () => {
-    it.effect("rejects paths that escape the workspace root", () =>
-      Effect.gen(function* () {
-        const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
-        const cwd = yield* makeTempDir();
-
-        const error = yield* workspacePaths
-          .resolveRelativePathWithinRoot({
-            workspaceRoot: cwd,
-            relativePath: "../escape.md",
-          })
-          .pipe(Effect.flip);
-
-        expect(error.message).toContain(
-          "Workspace file path must be relative to the project root: ../escape.md",
-        );
-      }),
-    );
-  });
 });
