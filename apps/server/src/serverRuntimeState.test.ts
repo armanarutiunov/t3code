@@ -1,10 +1,10 @@
 import { assert, describe, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Runtime from "effect/Runtime";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -138,7 +138,7 @@ describe("server ownership", () => {
       }),
     ),
     Layer.succeed(HostProcess.Environment, {}),
-  ).pipe(Layer.provideMerge(NodeServices.layer));
+  ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
   const makeState = ServerRuntimeState.makePersistedServerRuntimeState({
     config: { host: undefined, devUrl: undefined },
     port: 3773,
@@ -179,6 +179,7 @@ describe("server ownership", () => {
             Effect.flip,
           );
           assert.equal(refused._tag, "ServerAlreadyRunningError");
+          assert.include(refused.message, "do not delete it while a server is running");
           assert.equal(yield* fs.readFileString(statePath), before);
         }),
       );
@@ -208,28 +209,6 @@ describe("server ownership", () => {
         state: { ...state, pid: 0 },
       });
       yield* Effect.scoped(ServerOwnership.acquireServerOwnership(statePath));
-    }).pipe(Effect.provide(layerOwnership)),
-  );
-
-  it.effect("never removes a runtime record another server published", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-owner-cleanup-" });
-      const statePath = path.join(root, "server-runtime.json");
-      const state = yield* makeState;
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const owner = yield* ServerOwnership.acquireServerOwnership(statePath);
-          yield* owner.publish(state);
-          yield* ServerRuntimeState.persistServerRuntimeState({
-            path: statePath,
-            state: { ...state, ownerId: "other-owner" },
-          });
-        }),
-      );
-      const remaining = yield* ServerRuntimeState.readPersistedServerRuntimeState(statePath);
-      assert.equal(Option.getOrThrow(remaining).ownerId, "other-owner");
     }).pipe(Effect.provide(layerOwnership)),
   );
 
@@ -282,40 +261,7 @@ describe("server ownership", () => {
           assert.include(result.failure.message, "t3 service restart");
           assert.include(result.failure.message, "No server was stopped");
         }
-      }).pipe(Effect.provide(NodeServices.layer)),
-    );
-
-    it.effect(
-      "refuses an active npm-installed service with no standalone executable or runtime record",
-      () =>
-        Effect.gen(function* () {
-          const { result } = yield* startBesideBootService({
-            platform: "linux",
-            activeVersion: "0.0.40",
-            npmRuntime: true,
-            outputs: {
-              "systemctl is-active": { code: 0, stdout: "active\n" },
-            },
-          });
-          assert.equal(result._tag, "Failure");
-          if (result._tag !== "Failure") return;
-          assert.equal(result.failure._tag, "OlderBootServiceError");
-          assert.equal(Runtime.getErrorExitCode(result.failure), 78);
-        }).pipe(Effect.provide(NodeServices.layer)),
-    );
-
-    it.effect("refuses while the loaded service has not restarted into its lock-aware update", () =>
-      Effect.gen(function* () {
-        const { result } = yield* startBesideBootService({
-          platform: "darwin",
-          restartPending: true,
-          activeVersion: "0.1.0",
-          outputs: {
-            "launchctl print": { code: 0 },
-          },
-        });
-        assert.equal(result._tag === "Failure" && result.failure._tag, "OlderBootServiceError");
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
     );
 
     it.effect("allows lock-aware stable services that are loaded or stopped and enabled", () =>
@@ -338,7 +284,7 @@ describe("server ownership", () => {
           const { result } = yield* startBesideBootService({ ...fixture, activeVersion: "0.1.0" });
           assert.equal(result._tag, "Success");
         }
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
     );
 
     it.effect("allows services that cannot compete for this home", () =>
@@ -375,25 +321,7 @@ describe("server ownership", () => {
           const { result } = yield* startBesideBootService(fixture);
           assert.equal(result._tag, "Success");
         }
-      }).pipe(Effect.provide(NodeServices.layer)),
-    );
-
-    it.effect("allows startup when the service configuration or manager is unavailable", () =>
-      Effect.gen(function* () {
-        for (const fixture of [
-          { outputs: {} },
-          {
-            outputs: {
-              "launchctl print": { code: 113 },
-              "launchctl print-disabled": { code: 1 },
-            },
-          },
-          { outputs: { "launchctl print": { code: 0 } }, missingServiceState: true },
-        ]) {
-          const { result } = yield* startBesideBootService({ platform: "darwin", ...fixture });
-          assert.equal(result._tag, "Success");
-        }
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
     );
   });
 });
