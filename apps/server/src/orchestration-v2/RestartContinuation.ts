@@ -2,6 +2,7 @@ import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
+  isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
   MessageId,
   type OrchestrationV2Run,
@@ -10,15 +11,22 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import type { ProjectionRuntimeRecoveryState } from "./ProjectionStore.ts";
+import type {
+  ProjectionRecordField,
+  ProjectionRecordFilter,
+  ProjectionRecords,
+  ProjectionRuntimeRecoveryState,
+} from "./ProjectionStore.ts";
 
 import * as ServerSettings from "../serverSettings.ts";
 import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import {
+  type BackgroundWorkLossCause,
   awaitingProviderThreadId,
   cancelledRosterTaskWork,
   cancelledTurnItemWork,
+  continuationFailedBeforePrompt,
   isAwaitedWork,
   isRestartContinuationSource,
   cancelledBeforeStart,
@@ -28,12 +36,13 @@ import {
   restartContinuationNote,
 } from "./RestartBackgroundNote.ts";
 
-const CONTINUE_PROMPT = "Continue where you left off.";
+const CONTINUE_PROMPT =
+  "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.";
 
 const MAX_CONTINUATION_CHAIN = 3;
 const CONTINUATION_LOOP_WINDOW_MS = 5 * 60 * 1_000;
 
-function restartContinuationBlocked(
+function restartContinuationBlockReason(
   projection: Pick<
     ProjectionRuntimeRecoveryState,
     "thread" | "runtimeRequests" | "providerTurns" | "turnItems"
@@ -41,22 +50,20 @@ function restartContinuationBlocked(
   source: OrchestrationV2Run,
   now: DateTime.Utc,
   settled: boolean,
-): boolean {
+) {
   const { thread } = projection;
-  if (
-    thread.archivedAt !== null ||
-    thread.deletedAt !== null ||
-    thread.settledOverride === "settled" ||
-    (thread.snoozedUntil != null && DateTime.isGreaterThan(thread.snoozedUntil, now))
-  )
-    return true;
+  if (thread.archivedAt !== null) return "archived";
+  if (thread.deletedAt !== null) return "deleted";
+  if (thread.settledOverride === "settled") return "settled";
+  if (thread.snoozedUntil != null && DateTime.isGreaterThan(thread.snoozedUntil, now))
+    return "snoozed";
   const turn = latestProviderTurnForAttempt(projection.providerTurns, source.activeAttemptId);
   if (
     !settled &&
     turn !== undefined &&
     (turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted")
   )
-    return true;
+    return "provider-turn-ended";
   const waitingRequest = projection.runtimeRequests.some(
     (request) =>
       request.kind !== "dynamic_tool_call" &&
@@ -68,8 +75,8 @@ function restartContinuationBlocked(
           turn !== undefined &&
           turn.id === request.providerTurnId)),
   );
-  if (waitingRequest) return true;
-  return projection.turnItems.some(
+  if (waitingRequest) return "runtime-request";
+  const waitingSecret = projection.turnItems.some(
     (item) =>
       item.type === "secret_request" &&
       item.runId === source.id &&
@@ -79,12 +86,64 @@ function restartContinuationBlocked(
           source.completedAt !== null &&
           DateTime.Equivalence(item.completedAt, source.completedAt))),
   );
+  if (waitingSecret) return "secret-request";
 }
 
-/**
- * App-owned delegations are not counted: their own threads continue and report
- * back.
- */
+export function restartContinuationBlocked(
+  ...args: Parameters<typeof restartContinuationBlockReason>
+) {
+  return restartContinuationBlockReason(...args) !== undefined;
+}
+
+/** A Stop from the user, or from the parent that delegated the task, that a restart cut short. */
+export const restartStopRequested = Effect.fn("RestartContinuation.restartStopRequested")(
+  function* <E>(
+    getThreadRecords: <K extends ProjectionRecordField>(
+      threadId: ThreadId,
+      fields: ReadonlyArray<K>,
+      filter: ProjectionRecordFilter,
+    ) => Effect.Effect<ProjectionRecords<K>, E>,
+    thread: Pick<ProjectionRuntimeRecoveryState["thread"], "id" | "lineage" | "forkedFrom">,
+    source: Pick<OrchestrationV2Run, "id" | "delegatedTaskId">,
+  ) {
+    const { turnItems } = yield* getThreadRecords(thread.id, ["turnItems"], {
+      turnItemRunIds: [source.id],
+      turnItemTypes: ["run_interrupt_request"],
+      turnItemStatuses: ["completed"],
+    });
+    if (turnItems.some((item) => item.runId === source.id && item.type === "run_interrupt_request"))
+      return true;
+    const { lineage, forkedFrom } = thread;
+    const taskId =
+      source.delegatedTaskId ?? (forkedFrom?.type === "node" ? forkedFrom.nodeId : undefined);
+    if (
+      lineage.relationshipToParent !== "subagent" ||
+      lineage.parentThreadId === null ||
+      taskId === undefined
+    )
+      return false;
+    const task = (yield* getThreadRecords(lineage.parentThreadId, ["subagents"], {
+      subagentIds: [taskId],
+    })).subagents.find((candidate) => candidate.id === taskId);
+    // A settled task no longer owns later work in its thread.
+    if (
+      task === undefined ||
+      task.runId === null ||
+      task.result !== null ||
+      !isOrchestrationV2WorkActive(task.status)
+    )
+      return false;
+    return (
+      (yield* getThreadRecords(lineage.parentThreadId, ["turnItems"], {
+        turnItemTypes: ["run_interrupt_request"],
+        turnItemStatuses: ["completed"],
+        turnItemRunIds: [task.runId],
+      })).turnItems.length > 0
+    );
+  },
+);
+
+/** App-owned delegations continue in their own threads and report back. */
 function hasOpenAwaitedWork(
   projection: Pick<ProjectionRuntimeRecoveryState, "runs" | "turnItems">,
   providerThread: ProjectionRuntimeRecoveryState["providerThreads"][number],
@@ -92,7 +151,11 @@ function hasOpenAwaitedWork(
   const openItem = projection.turnItems.some((item) => {
     if (item.status !== "pending" && item.status !== "running" && item.status !== "waiting")
       return false;
-    if (item.type === "subagent" && item.origin === "app_owned" && item.childThreadId !== null)
+    if (
+      item.type === "subagent" &&
+      item.origin === "app_owned" &&
+      (item.childThreadId !== null || item.remoteChild !== undefined)
+    )
       return false;
     const work = cancelledTurnItemWork(item);
     return (
@@ -110,10 +173,7 @@ function hasOpenAwaitedWork(
   );
 }
 
-/**
- * A settled run needs a live session, so stale records from an older crash
- * never wake it.
- */
+/** Settled runs require a live session so stale crash records cannot wake them. */
 export function restartContinuationRun(
   projection: Pick<
     ProjectionRuntimeRecoveryState,
@@ -163,8 +223,7 @@ export function restartContinuationRun(
   const session = projection.providerSessions.find(
     (candidate) => candidate.id === providerThread.providerSessionId,
   );
-  // Most adapters keep a live session "ready" through its turns, so only a
-  // stopped or failed session rules out a live turn.
+  // Adapters remain ready during turns; only stopped or failed sessions rule out liveness.
   if (
     session === undefined ||
     session.providerInstanceId !== run.providerInstanceId ||
@@ -187,10 +246,18 @@ export function restartContinuationRun(
 }
 
 export const continueRestartedRun = Effect.fn("RestartContinuation.continueRestartedRun")(
-  function* (input: { readonly threadId: ThreadId; readonly sourceRunId: RunId }) {
+  function* (input: {
+    readonly threadId: ThreadId;
+    readonly sourceRunId: RunId;
+    readonly processLossCount?: number;
+    readonly cause?: BackgroundWorkLossCause;
+  }) {
+    const ids = { threadId: input.threadId, sourceRunId: input.sourceRunId };
+    const skip = (reason: string) =>
+      Effect.logInfo("orchestration-v2.restart-continuation.skipped", { ...ids, reason });
     const settings = yield* ServerSettings.ServerSettingsService;
     const enabled = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
-    if (!enabled) return;
+    if (!enabled) return yield* skip("settings-unavailable");
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const messageId = MessageId.make(`message:restart-continuation:${input.sourceRunId}`);
     const projection = yield* threads.getThreadRecords(
@@ -202,20 +269,23 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       !resolveProjectSettings(enabled, projection.thread.projectId).settings
         .continueThreadsAfterServerUpdate
     )
-      return;
-    if (projection.messages.some((message) => message.id === messageId)) return;
+      return yield* skip("disabled");
+    if (projection.messages.some((message) => message.id === messageId))
+      return yield* skip("already-dispatched");
     const source = projection.runs.find((run) => run.id === input.sourceRunId);
+    if (!source) return yield* skip("source-not-found");
     if (
-      !source ||
-      !isRestartContinuationSource(source, projection.providerTurns) ||
-      restartContinuationBlocked(
-        projection,
-        source,
-        yield* DateTime.now,
-        isRestartNoteSource(source, projection.providerTurns),
-      )
+      !isRestartContinuationSource(source, projection.providerTurns) &&
+      !continuationFailedBeforePrompt(source, projection.providerTurns)
     )
-      return;
+      return yield* skip("source-ineligible");
+    const reason = restartContinuationBlockReason(
+      projection,
+      source,
+      yield* DateTime.now,
+      isRestartNoteSource(source, projection.providerTurns),
+    );
+    if (reason) return yield* skip(reason);
     if (
       projection.runs.some(
         (run) =>
@@ -225,8 +295,9 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
           runRanAfter(run, source),
       )
     )
-      return;
-    if (projection.thread.providerInstanceId !== source.providerInstanceId) return;
+      return yield* skip("newer-run");
+    if (projection.thread.providerInstanceId !== source.providerInstanceId)
+      return yield* skip("provider-changed");
     // A turn that keeps crashing the server would otherwise restart it forever.
     let chainLength = 0;
     const loopWindowStart =
@@ -240,32 +311,23 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       if (DateTime.toEpochMillis(run.requestedAt) < loopWindowStart) break;
       chainLength += 1;
     }
-    if (chainLength >= MAX_CONTINUATION_CHAIN) {
-      yield* Effect.logWarning("Not continuing a run restarted too many times in a row", {
-        threadId: input.threadId,
-        sourceRunId: input.sourceRunId,
-      });
-      return;
-    }
-    const sourceRecords = yield* threads.getThreadRecords(
-      input.threadId,
-      ["messages", "turnItems"],
-      {
-        messageIds: [source.userMessageId],
-        turnItemRunIds: [source.id],
-        turnItemTypes: ["run_interrupt_request"],
-      },
-    );
     if (
-      sourceRecords.turnItems.some(
-        (item) => item.runId === source.id && item.type === "run_interrupt_request",
-      )
-    )
-      return;
-    const sourceMessage = sourceRecords.messages.find(
-      (message) => message.id === source.userMessageId,
-    );
-    if (sourceMessage !== undefined && isNativeMaintenanceCommand(sourceMessage)) return;
+      input.processLossCount === undefined
+        ? chainLength >= MAX_CONTINUATION_CHAIN
+        : input.processLossCount > MAX_CONTINUATION_CHAIN
+    ) {
+      return yield* Effect.logWarning("orchestration-v2.restart-continuation.skipped", {
+        ...ids,
+        reason: "restart-limit",
+      });
+    }
+    if (yield* restartStopRequested(threads.getThreadRecords, projection.thread, source))
+      return yield* skip("stop-requested");
+    const sourceMessage = (yield* threads.getThreadRecords(input.threadId, ["messages"], {
+      messageIds: [source.userMessageId],
+    })).messages.find((message) => message.id === source.userMessageId);
+    if (sourceMessage !== undefined && isNativeMaintenanceCommand(sourceMessage))
+      return yield* skip("maintenance-command");
     const note = restartContinuationNote(
       source,
       projection.runs,
@@ -273,7 +335,9 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       projection.attempts,
     );
     const noteText =
-      note.work.length === 0 ? undefined : restartCancelledBackgroundWorkNote(note.work);
+      note.work.length === 0
+        ? undefined
+        : restartCancelledBackgroundWorkNote(note.work, input.cause);
     const text =
       noteText === undefined
         ? CONTINUE_PROMPT
@@ -290,9 +354,12 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         notification: {
           source: { kind: "system" },
           outcome: "updated",
-          summary: note.settled
-            ? "T3 Code restarted and stopped background work"
-            : "T3 Code restarted and resumed this turn",
+          summary:
+            input.cause === "provider_exit"
+              ? "The agent runtime exited and stopped background work"
+              : note.settled
+                ? "T3 Code restarted and stopped background work"
+                : "T3 Code restarted and resumed this turn",
           detail: text,
         },
         attachments: [],
@@ -303,30 +370,35 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         restartContinuationOfRunId: input.sourceRunId,
       })
       .pipe(
-        // The project turned this instance off since the restart. No turn
-        // resumes, and the success path below still runs so a delegated
-        // child waiting on this run is recovered immediately instead of
-        // after EffectWorker exhausts its retries on a refusal that will
-        // not change.
+        Effect.flatMap(({ storedEvents, replayed }) => {
+          if (replayed) return skip("command-replayed");
+          // A stale command can be accepted with only a metadata update.
+          const created = storedEvents.find(
+            ({ event }) =>
+              event.type === "run.created" &&
+              event.payload.restartContinuationOfRunId === source.id,
+          );
+          if (!created) return skip("no-run-created");
+          return Effect.logInfo("orchestration-v2.restart-continuation.dispatched", {
+            ...ids,
+            runId: created.event.runId,
+          });
+        }),
+        // Disabled instances, and threads above a policy ceiling, cannot resume; still run success
+        // cleanup so delegated children recover without futile retries.
         Effect.catchTags({
-          ThreadManagementProviderInstanceDisabledError: (error) =>
-            Effect.logInfo("orchestration-v2.restart-continuation.instance-disabled", {
-              threadId: input.threadId,
-              sourceRunId: input.sourceRunId,
-              projectId: error.projectId,
-              instanceId: error.instanceId,
-            }),
+          ThreadManagementProviderInstanceDisabledError: () => skip("instance-disabled"),
+          OrchestratorRuntimeModeAboveCeilingError: () => skip("above-ceiling"),
         }),
       );
   },
-  // A delegated child this declined to continue still owes its parent a
-  // result. Once a continuation run exists this is a no-op; that run settles it.
+  // Declined child continuations still owe parent results; existing continuation runs settle them instead.
   (effect, input) =>
     effect.pipe(
       Effect.andThen(
         Effect.gen(function* () {
           const threads = yield* ThreadManagementService.ThreadManagementService;
-          yield* threads.recoverDelegatedTask(input.threadId, input.sourceRunId);
+          yield* threads.recoverDelegatedTask(input.threadId, { sourceRunId: input.sourceRunId });
         }),
       ),
     ),

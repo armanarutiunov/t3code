@@ -4,6 +4,7 @@ import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { isCommandAvailable, resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Console from "effect/Console";
+import { resolveEntryType } from "@t3tools/shared/directoryEntries";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Logger from "effect/Logger";
@@ -63,6 +64,21 @@ export class NativeStaticCheckCommandError extends Schema.TaggedError<NativeStat
   }
 }
 
+const kotlinToolCommands = ["ktlint", "detekt"] as const;
+
+export class NativeStaticCheckMissingToolError extends Schema.TaggedError<NativeStaticCheckMissingToolError>()(
+  "NativeStaticCheckMissingToolError",
+  {
+    commands: Schema.Array(Schema.Literals(kotlinToolCommands)),
+  },
+) {
+  override get message(): string {
+    const names = this.commands.join(" and ");
+    const verb = this.commands.length === 1 ? "is" : "are";
+    return `${names} ${verb} not installed; cannot run Kotlin static analysis. Install via \`brew bundle install --file apps/mobile/Brewfile\` or put the JVM tools on PATH.`;
+  }
+}
+
 const tools = [
   {
     command: "swiftlint",
@@ -84,6 +100,7 @@ const excludedDirectories = new Set([
   ".git",
   "build",
   "DerivedData",
+  "nitrogen",
   "node_modules",
   "Pods",
   "Vendor",
@@ -116,6 +133,16 @@ const warnMissingTool = (tool: NativeStaticTool, checkName: string) =>
   Effect.logWarning(
     `${tool.command} is not installed; skipping ${checkName}. Install it with '${tool.installHint}' or run 'brew bundle install --file apps/mobile/Brewfile'.`,
   );
+
+export const requireKotlinTools = Effect.fn("requireKotlinTools")(function* (available: {
+  readonly ktlint: boolean;
+  readonly detekt: boolean;
+}) {
+  const missing = kotlinToolCommands.filter((command) => !available[command]);
+  if (missing.length > 0) {
+    return yield* new NativeStaticCheckMissingToolError({ commands: missing });
+  }
+});
 
 export const runCommand = Effect.fn("runCommand")(function* (
   command: string,
@@ -180,7 +207,7 @@ export const collectSources = Effect.fn("mobile-native-static-check.collectSourc
 > {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const entries = yield* fs.readDirectory(directory).pipe(
+  const entries = yield* fs.readDirectoryEntries(directory).pipe(
     Effect.mapError(
       (cause) =>
         new NativeStaticCheckSourceDiscoveryError({
@@ -192,9 +219,9 @@ export const collectSources = Effect.fn("mobile-native-static-check.collectSourc
   );
   const sources: Array<string> = [];
 
-  for (const entry of entries) {
+  for (const { name: entry, type } of entries) {
     const entryPath = path.join(directory, entry);
-    const stat = yield* fs.stat(entryPath).pipe(
+    const kind = yield* resolveEntryType(fs, entryPath, type).pipe(
       Effect.mapError(
         (cause) =>
           new NativeStaticCheckSourceDiscoveryError({
@@ -205,7 +232,7 @@ export const collectSources = Effect.fn("mobile-native-static-check.collectSourc
       ),
     );
 
-    if (stat.type === "Directory") {
+    if (kind === "Directory") {
       const isGeneratedNativeProjectDirectory =
         directory === root && generatedNativeProjectDirectories.has(entry);
 
@@ -217,7 +244,7 @@ export const collectSources = Effect.fn("mobile-native-static-check.collectSourc
       continue;
     }
 
-    if (stat.type === "File" && sourceExtensions.has(path.extname(entry))) {
+    if (kind === "File" && sourceExtensions.has(path.extname(entry))) {
       sources.push(entryPath);
     }
   }
@@ -253,29 +280,24 @@ const runNativeStaticChecks = Effect.fn("runNativeStaticChecks")(function* () {
   }
 
   if (kotlinSources.length > 0) {
+    yield* requireKotlinTools({
+      ktlint: availableTools.get("ktlint") === true,
+      detekt: availableTools.get("detekt") === true,
+    });
+
     const relativeKotlinSources = kotlinSources.map((source) => path.relative(root, source));
-
-    if (availableTools.get("ktlint")) {
-      yield* runCommand("ktlint", relativeKotlinSources, root);
-    } else {
-      yield* warnMissingTool(tools[1], "ktlint");
-    }
-
-    if (availableTools.get("detekt")) {
-      yield* runCommand(
-        "detekt",
-        [
-          "--config",
-          "detekt.yml",
-          "--input",
-          relativeKotlinSources.join(","),
-          "--build-upon-default-config",
-        ],
-        root,
-      );
-    } else {
-      yield* warnMissingTool(tools[2], "detekt");
-    }
+    yield* runCommand("ktlint", relativeKotlinSources, root);
+    yield* runCommand(
+      "detekt",
+      [
+        "--config",
+        "detekt.yml",
+        "--input",
+        relativeKotlinSources.join(","),
+        "--build-upon-default-config",
+      ],
+      root,
+    );
   }
 
   yield* Console.log("Skipping generated native project folders: android/, ios/.");
@@ -284,7 +306,9 @@ const runNativeStaticChecks = Effect.fn("runNativeStaticChecks")(function* () {
 export const mobileNativeStaticCheckCommand = Command.make("mobile-native-static-check", {}, () =>
   runNativeStaticChecks(),
 ).pipe(
-  Command.withDescription("Run mobile native static analysis when native tools are available."),
+  Command.withDescription(
+    "Run mobile native static analysis. SwiftLint may be skipped when unavailable; ktlint and detekt are required when Kotlin sources exist.",
+  ),
 );
 
 if (import.meta.main) {
